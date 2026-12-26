@@ -22,7 +22,6 @@ impl MemoFileType {
 /// header organisation, we use the same struct internally
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct MemoHeader {
-    next_available_block_index: u32,
     block_size: u32,
 }
 
@@ -31,7 +30,7 @@ impl MemoHeader {
         src: &mut R,
         memo_type: MemoFileType,
     ) -> std::io::Result<Self> {
-        let next_available_block_index = src.read_u32::<LittleEndian>()?;
+        let _next_available_block_index = src.read_u32::<LittleEndian>()?;
         let block_size = match memo_type {
             MemoFileType::DbaseMemo | MemoFileType::DbaseMemo4 => {
                 match src.read_u16::<LittleEndian>()? {
@@ -45,10 +44,7 @@ impl MemoHeader {
             }
         };
 
-        Ok(Self {
-            next_available_block_index,
-            block_size,
-        })
+        Ok(Self { block_size })
     }
 }
 
@@ -108,17 +104,71 @@ impl<T: Read + Seek> MemoReader<T> {
                 }
             }
             MemoFileType::DbaseMemo => {
-                if let Err(e) = self.source.read_exact(&mut self.internal_buffer)
-                    && index != self.header.next_available_block_index - 1
-                    && e.kind() != std::io::ErrorKind::UnexpectedEof
-                {
-                    return Err(e);
-                }
-                match self.internal_buffer.iter().position(|b| *b == 0x1A) {
-                    Some(pos) => Ok(&self.internal_buffer[..pos]),
-                    None => Ok(&self.internal_buffer),
+                // There is no length, the memo goes on over as many blocks as needed
+                // until the terminator (or the end of the file, for the last memo)
+                let block_size = u64::from(self.header.block_size);
+                self.internal_buffer.clear();
+                loop {
+                    let block_start = self.internal_buffer.len();
+                    let num_read = self
+                        .source
+                        .by_ref()
+                        .take(block_size)
+                        .read_to_end(&mut self.internal_buffer)?;
+                    if let Some(pos) = self.internal_buffer[block_start..]
+                        .iter()
+                        .position(|b| *b == 0x1A)
+                    {
+                        return Ok(&self.internal_buffer[..block_start + pos]);
+                    }
+                    if (num_read as u64) < block_size {
+                        return Ok(&self.internal_buffer);
+                    }
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use std::io::Cursor;
+
+    const BLOCK_SIZE: usize = 512;
+
+    /// Creates a dBase III memo file, returns it with the block index of each memo
+    fn create_dbase3_memo_file(memos: &[Vec<u8>]) -> (Vec<u8>, Vec<u32>) {
+        let mut file = vec![0u8; BLOCK_SIZE];
+        let mut indices = vec![];
+        for memo in memos {
+            indices.push((file.len() / BLOCK_SIZE) as u32);
+            file.extend_from_slice(memo);
+            file.extend_from_slice(&[0x1A, 0x1A]);
+            file.resize(file.len().next_multiple_of(BLOCK_SIZE), 0);
+        }
+        (file, indices)
+    }
+
+    #[test]
+    fn test_read_dbase3_memo_of_any_length() {
+        let memos = [0, 1, 509, 510, 511, 512, 513, 1023, 1024, 1025, 5000, 3]
+            .map(|len| (0..len).map(|i| b'a' + (i % 26) as u8).collect::<Vec<u8>>());
+        let (file, indices) = create_dbase3_memo_file(&memos);
+
+        let mut reader = MemoReader::new(MemoFileType::DbaseMemo, Cursor::new(file)).unwrap();
+        for (memo, index) in memos.iter().zip(indices) {
+            assert_eq!(reader.read_data_at(index).unwrap(), memo);
+        }
+    }
+
+    #[test]
+    fn test_read_dbase3_last_memo_without_terminator() {
+        let (mut file, indices) = create_dbase3_memo_file(&[vec![b'a'; 600], vec![b'b'; 600]]);
+        file.truncate(indices[1] as usize * BLOCK_SIZE + 600);
+
+        let mut reader = MemoReader::new(MemoFileType::DbaseMemo, Cursor::new(file)).unwrap();
+        assert_eq!(reader.read_data_at(indices[0]).unwrap(), [b'a'; 600]);
+        assert_eq!(reader.read_data_at(indices[1]).unwrap(), [b'b'; 600]);
     }
 }
